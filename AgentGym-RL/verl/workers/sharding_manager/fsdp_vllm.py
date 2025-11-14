@@ -20,6 +20,12 @@ from torch.distributed.fsdp.fully_sharded_data_parallel import FullyShardedDataP
 from torch.distributed.fsdp.api import ShardingStrategy, ShardedStateDictConfig, StateDictType, FullStateDictConfig
 from torch.distributed.device_mesh import DeviceMesh
 
+try:
+    # for torch 2.5+
+    from torch.distributed.tensor import DTensor
+except ImportError:
+    from torch.distributed._tensor import DTensor
+
 from verl.third_party.vllm import LLM
 from verl.third_party.vllm import parallel_state as vllm_ps
 from verl import DataProto
@@ -43,6 +49,15 @@ class FSDPVLLMShardingManager(BaseShardingManager):
                  device_mesh: DeviceMesh = None):
         self.module = module
         self.inference_engine = inference_engine
+        
+        # Get model_runner based on vLLM version
+        if vllm_version in ('0.3.1', '0.4.2', '0.5.4', '0.6.3'):
+            # vLLM <= v0.6.3: worker is directly accessible
+            self.model_runner = self.inference_engine.llm_engine.model_executor.worker.model_runner
+        else:
+            # vLLM >= v0.7.0: use driver_worker
+            self.model_runner = self.inference_engine.llm_engine.model_executor.driver_worker.worker.model_runner
+        
         self.model_config = model_config
         self.device_mesh = device_mesh
 
@@ -69,22 +84,42 @@ class FSDPVLLMShardingManager(BaseShardingManager):
             self.gen_random_states = None
 
     def __enter__(self):
+        # Empty cache before syncing weights for better memory management
+        torch.cuda.empty_cache()
+        
         log_gpu_memory_usage('Before state_dict() in sharding manager memory', logger=logger)
         params = self.module.state_dict()
         log_gpu_memory_usage('After state_dict() in sharding manager memory', logger=logger)
+        
         # Copy, not share memory
         load_format = 'hf' if self.full_params else 'dtensor'
+        
         if vllm_version in ('0.4.2', '0.5.4', '0.6.3'):
+            # Old vLLM versions use sync_model_weights
             self.inference_engine.sync_model_weights(params, load_format=load_format)
         else:
+            # vLLM >= 0.7.0: use wake_up + load_weights
             self.inference_engine.wake_up()
-            # TODO(ZSL): deal with 'hf' format
+            
             if load_format == 'dtensor':
-                from verl.third_party.vllm import load_dtensor_weights
-                load_dtensor_weights(
-                    params, self.inference_engine.llm_engine.model_executor.driver_worker.worker.model_runner.model)
+                # Use load_weights method for better compatibility
+                model = self.model_runner.model
+                device = torch.cuda.current_device()
+                
+                # Convert DTensor to regular tensor and load
+                def prepare_param(param):
+                    if isinstance(param, DTensor):
+                        return param.to(device, non_blocking=True).full_tensor()
+                    else:
+                        return param.to(device, non_blocking=True)
+                
+                loaded_params = model.load_weights(
+                    ((name, prepare_param(param)) for name, param in params.items())
+                )
+                logger.info(f"vLLM loaded {len(loaded_params) if loaded_params else 0} parameters")
             else:
-                raise NotImplementedError(f'load_format {load_format} not implemented')
+                raise NotImplementedError(f'load_format {load_format} not implemented for vLLM >= 0.7.0')
+        
         log_gpu_memory_usage('After sync model weights in sharding manager', logger=logger)
 
         del params
@@ -104,11 +139,22 @@ class FSDPVLLMShardingManager(BaseShardingManager):
 
     def __exit__(self, exc_type, exc_value, traceback):
         log_gpu_memory_usage('Before vllm offload in sharding manager', logger=logger)
-        # TODO(ZSL): check this
+        
         if vllm_version in ('0.4.2', '0.5.4', '0.6.3'):
             self.inference_engine.offload_model_weights()
         else:
-            self.inference_engine.sleep(level=1)
+            # vLLM >= 0.7.0: use sleep with level=1
+            # Check if already sleeping to avoid warning
+            try:
+                if hasattr(self.inference_engine.llm_engine.model_executor, 'is_sleeping'):
+                    if not self.inference_engine.llm_engine.model_executor.is_sleeping:
+                        self.inference_engine.sleep(level=1)
+                else:
+                    # Fallback: just call sleep, vLLM will handle it
+                    self.inference_engine.sleep(level=1)
+            except Exception as e:
+                logger.debug(f"Sleep operation skipped or failed: {e}")
+        
         log_gpu_memory_usage('After vllm offload in sharding manager', logger=logger)
 
         # self.module.to('cuda')

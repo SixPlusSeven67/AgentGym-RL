@@ -14,7 +14,7 @@ export VLLM_ATTENTION_BACKEND=XFORMERS
 env_server_url="http://127.0.0.1:36005"
 
 sample_num=1
-max_rounds=30
+max_rounds=6
 
 ckpt_path="global_step_150/actor"
 model_path=${ckpt_path}/huggingface

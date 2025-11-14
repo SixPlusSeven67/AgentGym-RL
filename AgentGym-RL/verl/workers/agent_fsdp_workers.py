@@ -288,14 +288,39 @@ class ActorRolloutRefWorker(Worker):
         assert self.world_size % infer_tp == 0, f'rollout world_size: {self.world_size} is not divisible by infer_tp: {infer_tp}'
         rollout_device_mesh = init_device_mesh('cuda', mesh_shape=(dp, infer_tp), mesh_dim_names=['dp', 'infer_tp'])
 
-        from verl.workers.rollout.agent_vllm_rollout import vLLMRollout
+        from verl.workers.rollout.agent_vllm_rollout import vLLMRollout, vllm_mode
         from verl.workers.sharding_manager import FSDPVLLMShardingManager
+        
         log_gpu_memory_usage('Before building vllm rollout', logger=None)
-        rollout = vLLMRollout(actor_module=self.actor_module_fsdp,
-                                                 rollout_config=self.config.rollout,
-                                                 agentgym_config=self.config.agentgym,
-                                                 tokenizer=self.tokenizer,
-                                                 model_hf_config=self.actor_model_config)
+        
+        # Choose initialization based on vllm_mode
+        if vllm_mode == 'customized':
+            # Old-style initialization with actor_module (vLLM <= 0.6.3)
+            rollout = vLLMRollout(
+                actor_module=self.actor_module_fsdp,
+                rollout_config=self.config.rollout,
+                agentgym_config=self.config.agentgym,
+                tokenizer=self.tokenizer,
+                model_hf_config=self.actor_model_config
+            )
+        elif vllm_mode == 'spmd':
+            # New-style initialization with model_path (vLLM >= 0.7.0)
+            # For SPMD mode, we need the model path instead of module
+            model_path = self.config.model.path if hasattr(self.config.model, 'path') else None #?
+            if model_path is None:
+                raise ValueError("SPMD mode requires model.path in config")
+            
+            rollout = vLLMRollout(
+                model_path=model_path,
+                rollout_config=self.config.rollout,
+                agentgym_config=self.config.agentgym,
+                tokenizer=self.tokenizer,
+                model_hf_config=self.actor_model_config,
+                device_mesh=rollout_device_mesh
+            )
+        else:
+            raise ValueError(f"Unknown vllm_mode: {vllm_mode}")
+        
         log_gpu_memory_usage('After building vllm rollout', logger=None)
         if torch.distributed.get_world_size() == 1:
             self.config.rollout.load_format = 'dummy_hf'

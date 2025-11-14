@@ -9,12 +9,13 @@ cd AgentGym-RL
 source activate
 conda activate agentgym-rl
 export VLLM_ATTENTION_BACKEND=XFORMERS
-export WANDB_BASE_URL=https://api.bandw.top
+# export WANDB_BASE_URL=https://api.bandw.top
+export WANDB_MODE=offline 
 
-env_server_url="http://127.0.0.1:36005"
+env_server_url="http://127.0.0.1:8000"
 
 # start training
-wandb login xxx
+# wandb login xxx
 
 pure_agent_model_name="Qwen2.5-7B-Instruct"
 agent_model_path="models/${pure_agent_model_name}"
